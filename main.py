@@ -1,0 +1,248 @@
+from models import *
+import os
+import json
+from typing import List
+import arxiv
+import requests
+import uvicorn
+import fitz
+from fastapi import FastAPI, BackgroundTasks, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+
+# ================= 配置区域 =================
+DIFY_API_KEY = os.getenv("DIFY_API_KEY", "dataset-0Ql1wmhLX3ZGAZmBagPOoqSB")
+DIFY_BASE_URL = os.getenv("DIFY_BASE_URL", "http://localhost/v1")
+DIFY_DATASET_ID = os.getenv("DIFY_DATASET_ID", "573acd57-52b4-4ff0-a158-04b16019d087")
+PDF_DOWNLOAD_DIR = os.getenv("PDF_DOWNLOAD_DIR", "pdf")
+TEXT_TRUNCATION_LIMIT = int(os.getenv("TEXT_TRUNCATION_LIMIT", "100000"))
+
+app = FastAPI(title="Arxiv Middleware Demo for Dify")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ================= 核心逻辑函数 =================
+
+def _format_paper(result: arxiv.Result) -> PaperResponse:
+    """将 arxiv.Result 对象转换为 Pydantic 模型，处理时间格式"""
+    # 提取 Short ID (从 entry_id URL 中截取，或者直接使用 result.get_short_id() 如果可用)
+    short_id = result.get_short_id()
+
+    return PaperResponse(
+        id=short_id,
+        title=result.title,
+        summary=result.summary.replace("\n", " "),  # 清理换行符
+        published=result.published.strftime("%Y-%m-%d"),
+        authors=[a.name for a in result.authors],
+        pdf_url=result.pdf_url,
+        primary_category=result.primary_category
+    )
+
+
+def _process_sync_logic(paper_ids: List[str]):
+    """
+    实际执行下载和上传的逻辑
+    1. 根据 ID 反查 Arxiv 获取对象
+    2. 下载 PDF
+    3. 上传 Dify
+    """
+    client = arxiv.Client()
+    # 根据 ID 列表重新获取论文对象，确保信息准确
+    search = arxiv.Search(id_list=paper_ids)
+    results = list(client.results(search))
+
+    synced_log = []
+
+    # 确保 PDF 下载目录存在
+    os.makedirs(PDF_DOWNLOAD_DIR, exist_ok=True)
+
+    for paper in results:
+        try:
+            # 1. 下载 PDF
+            # 文件名格式: 2310.12345.pdf
+            filename = f"{paper.get_short_id()}.pdf"
+            # 使用指定目录
+            paper.download_pdf(dirpath=PDF_DOWNLOAD_DIR, filename=filename)
+            file_path = os.path.join(PDF_DOWNLOAD_DIR, filename)
+
+            # 2. 上传到 Dify
+            upload_resp = _upload_to_dify(file_path, paper)
+
+            synced_log.append({
+                "id": paper.get_short_id(),
+                "title": paper.title,
+                "status": "success",
+                "dify_doc_id": upload_resp.get("document", {}).get("id")
+            })
+            print(f"✅ [Success] {paper.title} uploaded.")
+
+        except Exception as e:
+            print(f"❌ [Error] Failed to sync {paper.get_short_id()}: {str(e)}")
+            synced_log.append({
+                "id": paper.get_short_id(),
+                "title": paper.title,
+                "status": "failed",
+                "error": str(e)
+            })
+
+    return synced_log
+
+
+def _upload_to_dify(file_path: str, paper_metadata: arxiv.Result):
+    """调用 Dify Dataset API 上传文件"""
+    url = f"{DIFY_BASE_URL}/datasets/{DIFY_DATASET_ID}/document/create_by_file"
+    headers = {"Authorization": f"Bearer {DIFY_API_KEY}"}
+
+    # 准备 Multipart/form-data
+    # 根据 Dify API 文档，需要将参数打包在一个名为 'data' 的 JSON 字符串中
+    with open(file_path, 'rb') as f:
+        files = {'file': f}
+        # 构造 data 字段的字典
+        data_payload = {
+            "indexing_technique": "high_quality",
+            "process_rule": {"mode": "automatic"},
+            "data_source_type": "upload_file"  # 补充必须的字段
+        }
+        # 将字典转换为 JSON 字符串
+        data = {'data': json.dumps(data_payload)}
+
+        response = requests.post(url, headers=headers, files=files, data=data)
+
+    if response.status_code != 200:
+        raise Exception(f"Dify API Error: {response.text}")
+
+    return response.json()
+
+
+# ================= 接口定义 =================
+
+# 1. 搜索接口
+@app.post("/search", response_model=List[PaperResponse], summary="搜索 Arxiv 论文")
+async def search_papers(req: SearchRequest):
+    """
+    根据关键词和时间范围搜索论文。
+    """
+    # 构造查询语句
+    query_str = f"all:{req.keyword}"
+    if req.time_range and req.time_range != "":
+        # 拼接时间范围，例如: all:LLM AND submittedDate:[202301010000 TO 202312312359]
+        query_str += f" AND submittedDate:{req.time_range}"
+
+    print(f"🔍 Searching: {query_str}")
+
+    client = arxiv.Client()
+    search = arxiv.Search(
+        query=query_str,
+        max_results=req.limit,
+        sort_by=arxiv.SortCriterion.SubmittedDate
+    )
+
+    results = []
+    for r in client.results(search):
+        results.append(_format_paper(r))
+
+    return results
+
+
+# 2. 同步接口 (版本 A: 异步后台处理)
+@app.post("/sync/background", summary="异步同步论文 (立即返回)")
+async def sync_papers_background(req: SyncRequest, background_tasks: BackgroundTasks):
+    """
+    接收 ID 列表，立即返回 '开始处理'，在后台下载并上传。
+    适合 Chatflow 避免超时。
+    """
+    # 将耗时任务添加到后台
+    background_tasks.add_task(_process_sync_logic, req.paper_ids)
+
+    return {
+        "status": "accepted",
+        "message": f"已开始后台同步 {len(req.paper_ids)} 篇论文，请稍后在知识库中查看。",
+        "target_ids": req.paper_ids
+    }
+
+
+# 2. 同步接口 (版本 B: 同步阻塞处理)
+@app.post("/sync/blocking", summary="同步阻塞下载 (等待完成后返回)")
+async def sync_papers_blocking(req: SyncRequest):
+    """
+    接收 ID 列表，等待所有下载上传完成后返回结果。
+    适合调试或文件较少时使用。
+    """
+    try:
+        results = _process_sync_logic(req.paper_ids)
+        return {
+            "status": "completed",
+            "results": results
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# 3. 获取论文全文接口
+@app.get("/paper/text/{short_id}", response_model=PaperTextResponse, summary="获取指定论文的纯文本")
+async def get_paper_text(short_id: str):
+    """
+    根据 Short ID 从本地 PDF 文件中提取纯文本。
+    如果文本超过预设长度，将被截断。
+    """
+    file_path = os.path.join(PDF_DOWNLOAD_DIR, f"{short_id}.pdf")
+
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail=f"Paper with ID '{short_id}' not found in local directory.")
+
+    try:
+        doc = fitz.open(file_path)
+        full_text = "".join(page.get_text() for page in doc)
+        doc.close()
+
+        truncated = False
+        if len(full_text) > TEXT_TRUNCATION_LIMIT:
+            full_text = full_text[:TEXT_TRUNCATION_LIMIT]
+            truncated = True
+
+        return PaperTextResponse(
+            id=short_id,
+            text=full_text,
+            truncated=truncated
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to parse PDF for paper '{short_id}': {str(e)}")
+
+
+# 4. 获取已下载论文列表
+@app.get("/papers/list", response_model=List[PaperListItem], summary="获取所有已下载的PDF论文列表")
+async def list_downloaded_papers():
+    """
+    列出所有已下载到本地 PDF_DOWNLOAD_DIR 目录的论文。
+    返回 {id: '文件名', name: '文件名'} 格式的列表。
+    """
+    papers_list = []
+    if os.path.exists(PDF_DOWNLOAD_DIR):
+        for filename in os.listdir(PDF_DOWNLOAD_DIR):
+            if filename.endswith(".pdf"):
+                short_id = os.path.splitext(filename)[0]  # 获取不带扩展名的文件名
+                papers_list.append(PaperListItem(id=short_id, name=short_id))
+    return papers_list
+
+
+# 5. 预览指定 PDF
+@app.get("/paper/view/{short_id}", summary="预览指定ID的PDF文件")
+async def view_paper_pdf(short_id: str):
+    """
+    为前端 Iframe 提供指定 PDF 的文件流。
+    """
+    file_path = os.path.join(PDF_DOWNLOAD_DIR, f"{short_id}.pdf")
+
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail=f"Paper with ID '{short_id}' not found.")
+
+    return FileResponse(file_path, media_type='application/pdf')
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=28080)
