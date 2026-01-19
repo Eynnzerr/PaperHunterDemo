@@ -1,12 +1,14 @@
 from models import *
 import os
 import json
+import asyncio
 from typing import List
 import arxiv
 import requests
 import uvicorn
 import fitz
-from fastapi import FastAPI, BackgroundTasks, HTTPException
+from conn_manager import manager
+from fastapi import FastAPI, BackgroundTasks, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -26,6 +28,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+arxiv_client = arxiv.Client()
+
 # ================= 核心逻辑函数 =================
 
 def _format_paper(result: arxiv.Result) -> PaperResponse:
@@ -44,17 +48,29 @@ def _format_paper(result: arxiv.Result) -> PaperResponse:
     )
 
 
-def _process_sync_logic(paper_ids: List[str]):
+def _get_papers_list() -> List[PaperListItem]:
+    """获取本地已下载的论文列表"""
+    papers_list = []
+    if os.path.exists(PDF_DOWNLOAD_DIR):
+        for filename in os.listdir(PDF_DOWNLOAD_DIR):
+            if filename.endswith(".pdf"):
+                short_id = os.path.splitext(filename)[0]
+                papers_list.append(PaperListItem(id=short_id, name=short_id))
+    return papers_list
+
+
+async def _process_sync_logic(paper_ids: List[str]):
     """
     实际执行下载和上传的逻辑
     1. 根据 ID 反查 Arxiv 获取对象
     2. 下载 PDF
     3. 上传 Dify
+    4. 通过 WebSocket广播更新
     """
-    client = arxiv.Client()
     # 根据 ID 列表重新获取论文对象，确保信息准确
+    print(f"Start syncing {len(paper_ids)} papers...")
     search = arxiv.Search(id_list=paper_ids)
-    results = list(client.results(search))
+    results = list(arxiv_client.results(search))
 
     synced_log = []
 
@@ -63,14 +79,17 @@ def _process_sync_logic(paper_ids: List[str]):
 
     for paper in results:
         try:
-            # 1. 下载 PDF
-            # 文件名格式: 2310.12345.pdf
+            # 1. 下载 PDF (使用 asyncio.to_thread 运行同步的下载方法)
             filename = f"{paper.get_short_id()}.pdf"
-            # 使用指定目录
-            paper.download_pdf(dirpath=PDF_DOWNLOAD_DIR, filename=filename)
+            print(f"Downloading {filename}...")
+            await asyncio.to_thread(paper.download_pdf, dirpath=PDF_DOWNLOAD_DIR, filename=filename)
             file_path = os.path.join(PDF_DOWNLOAD_DIR, filename)
 
-            # 2. 上传到 Dify
+            # 2. 广播更新
+            updated_list = _get_papers_list()
+            await manager.broadcast(json.dumps([item.model_dump() for item in updated_list]))
+
+            # 3. 上传到 Dify
             upload_resp = _upload_to_dify(file_path, paper)
 
             synced_log.append({
@@ -128,22 +147,22 @@ async def search_papers(req: SearchRequest):
     根据关键词和时间范围搜索论文。
     """
     # 构造查询语句
-    query_str = f"all:{req.keyword}"
-    if req.time_range and req.time_range != "":
-        # 拼接时间范围，例如: all:LLM AND submittedDate:[202301010000 TO 202312312359]
-        query_str += f" AND submittedDate:{req.time_range}"
+    query_str = f"{req.keyword}"
+    # if req.time_range and req.time_range != "":
+    #     # 拼接时间范围，例如: all:LLM AND submittedDate:[202301010000 TO 202312312359]
+    #     query_str += f" AND submittedDate:{req.time_range}"
 
     print(f"🔍 Searching: {query_str}")
 
-    client = arxiv.Client()
     search = arxiv.Search(
         query=query_str,
         max_results=req.limit,
         sort_by=arxiv.SortCriterion.SubmittedDate
     )
+    search_results = arxiv_client.results(search)
 
     results = []
-    for r in client.results(search):
+    for r in search_results:
         results.append(_format_paper(r))
 
     return results
@@ -221,13 +240,7 @@ async def list_downloaded_papers():
     列出所有已下载到本地 PDF_DOWNLOAD_DIR 目录的论文。
     返回 {id: '文件名', name: '文件名'} 格式的列表。
     """
-    papers_list = []
-    if os.path.exists(PDF_DOWNLOAD_DIR):
-        for filename in os.listdir(PDF_DOWNLOAD_DIR):
-            if filename.endswith(".pdf"):
-                short_id = os.path.splitext(filename)[0]  # 获取不带扩展名的文件名
-                papers_list.append(PaperListItem(id=short_id, name=short_id))
-    return papers_list
+    return _get_papers_list()
 
 
 # 5. 预览指定 PDF
@@ -242,6 +255,22 @@ async def view_paper_pdf(short_id: str):
         raise HTTPException(status_code=404, detail=f"Paper with ID '{short_id}' not found.")
 
     return FileResponse(file_path, media_type='application/pdf')
+
+
+# 6. WebSocket 实时更新端点
+@app.websocket("/ws/connect")
+async def websocket_endpoint(websocket: WebSocket):
+    await manager.connect(websocket)
+    try:
+        # 客户端初次连接时，发送一次当前列表
+        initial_list = _get_papers_list()
+        await websocket.send_text(json.dumps([item.model_dump() for item in initial_list]))
+
+        # 保持连接
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        manager.disconnect(websocket)
 
 
 if __name__ == "__main__":

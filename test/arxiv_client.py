@@ -6,7 +6,7 @@ if __name__ == '__main__':
 
     # Search for the 10 most recent articles matching the keyword "quantum."
     search = arxiv.Search(
-        query="quantum",
+        query="quantum AND submittedDate:[202601010610 TO 202601080610]",
         max_results=5,
         sort_by=arxiv.SortCriterion.SubmittedDate
     )
@@ -14,7 +14,7 @@ if __name__ == '__main__':
     results = client.results(search)
 
     # `results` is a generator; you can iterate over its elements one by one...
-    for r in client.results(search):
+    for r in results:
         # print(r)
         print(f'title:{r.title}, authors:{r.authors}, entry_id:{r.entry_id}, pdf_url:{r.pdf_url}')
         # pdf_filename = f"{r.get_short_id()}.pdf"
