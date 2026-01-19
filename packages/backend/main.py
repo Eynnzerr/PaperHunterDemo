@@ -1,6 +1,8 @@
 from models import *
 import os
 import json
+import time
+import random
 import asyncio
 from typing import List
 import arxiv
@@ -14,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 # ================= 配置区域 =================
 DIFY_API_KEY = os.getenv("DIFY_API_KEY", "dataset-0Ql1wmhLX3ZGAZmBagPOoqSB")
-DIFY_BASE_URL = os.getenv("DIFY_BASE_URL", "http://localhost/v1")
+DIFY_BASE_URL = os.getenv("DIFY_BASE_URL", "http://192.168.120.66/v1")
 DIFY_DATASET_ID = os.getenv("DIFY_DATASET_ID", "573acd57-52b4-4ff0-a158-04b16019d087")
 PDF_DOWNLOAD_DIR = os.getenv("PDF_DOWNLOAD_DIR", "pdf")
 TEXT_TRUNCATION_LIMIT = int(os.getenv("TEXT_TRUNCATION_LIMIT", "100000"))
@@ -28,7 +30,49 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-arxiv_client = arxiv.Client()
+# ================= Arxiv Rate Control Strategy =================
+# Follow arXiv recommended request interval (>= 3s), with exponential backoff on 429
+REQUEST_GAP_SECONDS = 3.2          # Fixed interval, slightly greater than 3 seconds
+MAX_RETRIES = 6                    # Max retry count for 429 errors
+BACKOFF_BASE = 2.0                 # Exponential backoff base
+BACKOFF_JITTER = (0.0, 0.8)        # Jitter to avoid synchronized retries
+
+arxiv_client = arxiv.Client(
+    page_size=10,
+    delay_seconds=REQUEST_GAP_SECONDS,
+    num_retries=0  # Disable built-in retry, use custom retry logic
+)
+
+
+def run_search_once(client: arxiv.Client, search: arxiv.Search):
+    """Execute a search with exponential backoff retry on 429 errors."""
+    last_request_ts = 0.0
+
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            # Rate limiting: wait for fixed interval before each request
+            now = time.time()
+            sleep_for = REQUEST_GAP_SECONDS - (now - last_request_ts)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+
+            last_request_ts = time.time()
+
+            # Convert generator to list to avoid interruptions during iteration
+            return list(client.results(search))
+
+        except arxiv.HTTPError as e:
+            # Only retry on 429, raise other HTTP errors immediately
+            if getattr(e, "status", None) == 429 or "HTTP 429" in str(e):
+                if attempt == MAX_RETRIES:
+                    raise
+
+                backoff = (BACKOFF_BASE ** attempt) + random.uniform(*BACKOFF_JITTER)
+                print(f"Rate limited (429), retrying in {backoff:.2f}s (attempt {attempt + 1}/{MAX_RETRIES})")
+                time.sleep(backoff)
+                continue
+            raise
+    return []
 
 # ================= 核心逻辑函数 =================
 
@@ -36,7 +80,6 @@ def _format_paper(result: arxiv.Result) -> PaperResponse:
     """将 arxiv.Result 对象转换为 Pydantic 模型，处理时间格式"""
     # 提取 Short ID (从 entry_id URL 中截取，或者直接使用 result.get_short_id() 如果可用)
     short_id = result.get_short_id()
-
     return PaperResponse(
         id=short_id,
         title=result.title,
@@ -70,7 +113,7 @@ async def _process_sync_logic(paper_ids: List[str]):
     # 根据 ID 列表重新获取论文对象，确保信息准确
     print(f"Start syncing {len(paper_ids)} papers...")
     search = arxiv.Search(id_list=paper_ids)
-    results = list(arxiv_client.results(search))
+    results = await asyncio.to_thread(run_search_once, arxiv_client, search)
 
     synced_log = []
 
@@ -159,7 +202,8 @@ async def search_papers(req: SearchRequest):
         max_results=req.limit,
         sort_by=arxiv.SortCriterion.SubmittedDate
     )
-    search_results = arxiv_client.results(search)
+    # Use rate-controlled search function
+    search_results = await asyncio.to_thread(run_search_once, arxiv_client, search)
 
     results = []
     for r in search_results:

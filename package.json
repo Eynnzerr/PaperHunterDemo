@@ -1,0 +1,13 @@
+{
+  "name": "paper-hunter",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:frontend": "npm run dev -w packages/frontend",
+    "build:frontend": "npm run build -w packages/frontend",
+    "start:frontend": "npm run start -w packages/frontend"
+  }
+}
