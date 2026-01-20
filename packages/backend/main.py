@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 # ================= 配置区域 =================
 DIFY_API_KEY = os.getenv("DIFY_API_KEY", "dataset-0Ql1wmhLX3ZGAZmBagPOoqSB")
-DIFY_BASE_URL = os.getenv("DIFY_BASE_URL", "http://192.168.120.66/v1")
+DIFY_BASE_URL = os.getenv("DIFY_BASE_URL", "http://localhost/v1")
 DIFY_DATASET_ID = os.getenv("DIFY_DATASET_ID", "573acd57-52b4-4ff0-a158-04b16019d087")
 PDF_DOWNLOAD_DIR = os.getenv("PDF_DOWNLOAD_DIR", "pdf")
 TEXT_TRUNCATION_LIMIT = int(os.getenv("TEXT_TRUNCATION_LIMIT", "100000"))

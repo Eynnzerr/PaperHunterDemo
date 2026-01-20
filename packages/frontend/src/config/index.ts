@@ -1,8 +1,8 @@
 // Dify Chatbot Configuration
 export const DIFY_CONFIG = {
   token: 'j6gYFQafNW4P8W1F',
-  baseUrl: 'http://192.168.120.66',
-  embedScript: 'http://192.168.120.66/embed.min.js',
+  baseUrl: 'http://localhost',
+  embedScript: 'http://localhost/embed.min.js',
 };
 
 // Backend API Configuration
